@@ -29,7 +29,7 @@ concurrency:
 jobs:
   publish:
     name: Build & Push Prod
-    runs-on: self-hosted
+    runs-on: [self-hosted, botlearn-runner-us]
     timeout-minutes: 45
     permissions:
       contents: read
