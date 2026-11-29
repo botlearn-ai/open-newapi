@@ -13,87 +13,15 @@ on:
         options:
           - us
 
-env:
-  PUSH_REGION: ${{ inputs.region || 'us' }}
-  ECR_REGISTRY: 928112001319.dkr.ecr.us-east-1.amazonaws.com
-  ECR_US_REGISTRY: 928112001319.dkr.ecr.us-east-1.amazonaws.com
-  ECR_US_REGION: us-east-1
-  ECR_US_REPOSITORY: open/open-newapi
-  PROJECT: open-newapi
-  COMPOSE_FILE: /www/devops/deployments/test/open-newapi/docker-compose.yaml
-
-concurrency:
-  group: deploy-test
-  cancel-in-progress: false
+permissions:
+  contents: read
 
 jobs:
-  deploy:
-    name: Build & Push & Deploy Test
-    runs-on: self-hosted
-    timeout-minutes: 30
+  retired:
+    name: Retired US Test deployment
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Build docker image
+      - name: Reject retired host deployment
         run: |
-          docker build -t "$PROJECT:test" .
-          echo "✅ Built $PROJECT:test"
-
-      - name: Log in to US ECR
-        id: ecr_us_login
-        if: env.PUSH_REGION == 'us' || env.PUSH_REGION == 'both'
-        uses: ./.github/actions/ecr-login
-        with:
-          label: US
-          registry: ${{ env.ECR_US_REGISTRY }}
-          region: ${{ env.ECR_US_REGION }}
-          repository: ${{ env.ECR_US_REPOSITORY }}
-          access-key-id: ${{ secrets.AWS_US_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.AWS_US_SECRET_ACCESS_KEY }}
-          session-token: ${{ secrets.AWS_US_SESSION_TOKEN }}
-          allow-ambient-credentials: "true"
-
-      - name: Push to US ECR
-        if: env.PUSH_REGION == 'us' || env.PUSH_REGION == 'both'
-        run: |
-          docker tag "$PROJECT:test" "$ECR_US_REGISTRY/$ECR_US_REPOSITORY:test"
-          docker push "$ECR_US_REGISTRY/$ECR_US_REPOSITORY:test"
-          echo "✅ Pushed $ECR_US_REGISTRY/$ECR_US_REPOSITORY:test"
-
-      - name: Verify GitOps test configuration
-        if: env.PUSH_REGION == 'us' || env.PUSH_REGION == 'both'
-        run: |
-          expected_image="$ECR_US_REGISTRY/$ECR_US_REPOSITORY:test"
-          compose_images="$(docker compose -f "$COMPOSE_FILE" config --images)"
-
-          if ! grep -Fxq "$expected_image" <<< "$compose_images"; then
-            echo "::error::GitOps config is not synchronized to $expected_image"
-            printf '%s\n' "$compose_images"
-            exit 1
-          fi
-
-          if ! git -C /www/devops diff --quiet -- deployments/test/open-newapi/docker-compose.yaml; then
-            echo "::error::GitOps test configuration has server-local changes"
-            exit 1
-          fi
-
-      - name: Deploy test (docker compose)
-        if: env.PUSH_REGION == 'us' || env.PUSH_REGION == 'both'
-        run: |
-          docker compose -f "$COMPOSE_FILE" pull open-newapi
-          docker compose -f "$COMPOSE_FILE" up -d open-newapi
-          echo "✅ Test deployment restarted"
-
-      - name: Health check
-        if: env.PUSH_REGION == 'us' || env.PUSH_REGION == 'both'
-        run: |
-          for _ in $(seq 1 20); do
-            if curl -fsS http://localhost:8054/api/status | grep -Eq '"success"[[:space:]]*:[[:space:]]*true'; then
-              echo "✅ Service healthy"
-              exit 0
-            fi
-            sleep 3
-          done
-          echo "❌ Health check failed"
-          docker compose -f "$COMPOSE_FILE" logs --tail=50 open-newapi
+          echo "::error::The old US Test host deployment is retired. Use the current China Test delivery workflow."
           exit 1
