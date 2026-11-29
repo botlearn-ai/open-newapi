@@ -23,7 +23,9 @@ jobs:
   deploy-cn-test:
     name: Publish and deploy China Test
     if: github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, Linux, ARM64, botlearn-runner-us]
+    runs-on:
+      - codebuild-botlearn-runner-cb-hk-${{ github.run_id }}-${{ github.run_attempt }}
+      - cb-open-newapi-cn-test
     timeout-minutes: 60
     env:
       DOCKER_CONFIG: /tmp/open-newapi-cn-test-${{ github.run_id }}-${{ github.run_attempt }}

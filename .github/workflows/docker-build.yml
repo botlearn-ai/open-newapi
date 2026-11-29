@@ -29,7 +29,11 @@ concurrency:
 jobs:
   publish:
     name: Build & Push Prod
-    runs-on: self-hosted
+    # Requires the reviewed dedicated role in aibrary-devops #1467 before use.
+    if: github.ref == 'refs/heads/main'
+    runs-on:
+      - codebuild-botlearn-runner-cb-hk-${{ github.run_id }}-${{ github.run_attempt }}
+      - cb-open-newapi-prod
     timeout-minutes: 45
     permissions:
       contents: read
@@ -38,6 +42,17 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify trusted native ARM source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(uname -m)" = aarch64
 
       - name: Isolate Docker authentication
         shell: bash
@@ -53,18 +68,23 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Assume dedicated US publisher
+        if: env.PUSH_REGION == 'us' || env.PUSH_REGION == 'both'
+        uses: aws-actions/configure-aws-credentials@ff717079ee2060e4bcee96c4779b553acc87447c # v6.1.0
+        with:
+          role-to-assume: arn:aws:iam::928112001319:role/open-newapi-prod-us-publish
+          aws-region: us-east-1
+          allowed-account-ids: '928112001319'
+          unset-current-credentials: true
+
       - name: Log in to US ECR
         if: env.PUSH_REGION == 'us' || env.PUSH_REGION == 'both'
-        uses: ./.github/actions/ecr-login
-        with:
-          label: US
-          registry: ${{ env.ECR_US_REGISTRY }}
-          region: ${{ env.ECR_US_REGION }}
-          repository: ${{ env.ECR_US_REPOSITORY }}
-          access-key-id: ${{ secrets.AWS_US_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.AWS_US_SECRET_ACCESS_KEY }}
-          session-token: ${{ secrets.AWS_US_SESSION_TOKEN }}
-          allow-ambient-credentials: "true"
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws ecr describe-repositories --region "$ECR_US_REGION" --repository-names "$ECR_US_REPOSITORY" >/dev/null
+          aws ecr get-login-password --region "$ECR_US_REGION" \
+            | docker login --username AWS --password-stdin "$ECR_US_REGISTRY"
 
       - name: Log in to CN ECR
         if: env.PUSH_REGION == 'cn' || env.PUSH_REGION == 'both'
