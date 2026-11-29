@@ -14,7 +14,9 @@ def test_cn_test_workflow_is_main_push_or_main_dispatch_and_arm64() -> None:
     assert "\n  push:\n    branches: [main]\n" in workflow
     assert "\n  workflow_dispatch:\n" in workflow
     assert "if: github.ref == 'refs/heads/main'" in workflow
-    assert "runs-on: [self-hosted, Linux, ARM64, botlearn-runner-us]" in workflow
+    assert "codebuild-botlearn-runner-cb-hk-${{ github.run_id }}-${{ github.run_attempt }}" in workflow
+    assert "cb-open-newapi-cn-test" in workflow
+    assert "botlearn-runner-us" not in workflow
     assert "fetch-depth: 0" in workflow
     assert 'test "$(uname -m)" = aarch64' in workflow
     assert "docker buildx build --platform linux/arm64 --push" in workflow
@@ -65,10 +67,14 @@ def test_buildx_is_removed_before_the_isolated_docker_config() -> None:
     )
 
 
-def test_existing_manual_publisher_is_us_only() -> None:
+def test_old_us_manual_deploy_is_retired() -> None:
     legacy = (REPO_ROOT / ".github/workflows/deploy-test.yml").read_text(encoding="utf-8")
     assert "\n  workflow_dispatch:\n" in legacy
-    assert "ECR_US_REPOSITORY: open/open-newapi" in legacy
+    assert "Reject retired host deployment" in legacy
+    assert "runs-on: ubuntu-latest" in legacy
+    assert "exit 1" in legacy
+    assert "/www/devops" not in legacy
+    assert "self-hosted" not in legacy
     assert "ECR_CN_REPOSITORY" not in legacy
     assert "Push to CN ECR" not in legacy
     assert "dkr.ecr.cn-northwest-1.amazonaws.com.cn" not in legacy
