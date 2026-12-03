@@ -42,6 +42,21 @@ jobs:
           printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{40}$'
           test "$(uname -m)" = aarch64
 
+      - name: Check whether the legacy Test rollout is needed
+        id: rollout
+        env:
+          BEFORE: ${{ github.event.before }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          legacy=true
+          if [[ "$GITHUB_EVENT_NAME" == push && "$BEFORE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BEFORE^{commit}"; then
+            if git diff --quiet "$BEFORE" "$GITHUB_SHA" -- . ':(exclude).github/workflows/deploy-test-cn.yml'; then
+              legacy=false
+            fi
+          fi
+          echo "legacy=$legacy" >> "$GITHUB_OUTPUT"
+
       - name: Create DevOps repository token
         id: devops-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
@@ -97,6 +112,7 @@ jobs:
           if [ -n "$existing_digest" ]; then
             printf '%s' "$existing_digest" | grep -Eq '^sha256:[0-9a-f]{64}$'
             test -z "$failure_code"
+            echo "digest=$existing_digest" >> "$GITHUB_OUTPUT"
             echo "exists=true" >> "$GITHUB_OUTPUT"
             echo "Reusing immutable candidate $ECR_REPOSITORY:$CANDIDATE_TAG"
           else
@@ -105,14 +121,17 @@ jobs:
           fi
 
       - name: Build and push immutable ARM64 candidate
+        id: build-runtime
         if: steps.candidate.outputs.exists != 'true'
         run: |
           set -euo pipefail
           image="$CN_REGISTRY/$ECR_REPOSITORY:$CANDIDATE_TAG"
-          docker buildx build --platform linux/arm64 --push \
+          docker buildx build --platform linux/arm64 --push --metadata-file "$RUNNER_TEMP/cn-runtime-build.json" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --tag "$image" .
           docker buildx imagetools inspect "$image"
+          digest="$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/cn-runtime-build.json")"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Resolve immutable migration candidate
         id: migration-candidate
@@ -142,7 +161,46 @@ jobs:
             --tag "$image" .
           docker buildx imagetools inspect "$image"
 
+      - name: Verify the runtime source revision
+        if: github.event_name == 'push'
+        env:
+          DIGEST: ${{ steps.build-runtime.outputs.digest || steps.candidate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          image="$CN_REGISTRY/$ECR_REPOSITORY@$DIGEST"
+          docker pull --platform linux/arm64 "$image"
+          test "$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$GITHUB_SHA"
+
+      - name: Check out the reviewed Test signer
+        if: github.event_name == 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: readai-team/aibrary-devops
+          token: ${{ steps.devops-token.outputs.token }}
+          ref: 25123a5209523655c2781be7b4c8beea5cad0551
+          path: .signer
+          sparse-checkout: .github/actions/sign-test-cn-image
+          persist-credentials: false
+
+      - name: Assume the registered China Test role
+        if: github.event_name == 'push'
+        uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
+        with:
+          role-to-assume: arn:aws-cn:iam::247328583315:role/open-newapi-test-cn-deploy
+          aws-region: cn-northwest-1
+          audience: sts.amazonaws.com.cn
+          allowed-account-ids: '247328583315'
+
+      - name: Sign the verified China Test runtime
+        if: github.event_name == 'push'
+        uses: ./.signer/.github/actions/sign-test-cn-image
+        with:
+          service: open-newapi
+          digest: ${{ steps.build-runtime.outputs.digest || steps.candidate.outputs.digest }}
+
       - name: Migrate, promote and restart China Test
+        if: vars.CN_TEST_LEGACY_DEPLOY_DISABLED != 'true' && steps.rollout.outputs.legacy == 'true'
         uses: ./.devops/.github/actions/deploy-test-cn
         with:
           product: open-newapi
