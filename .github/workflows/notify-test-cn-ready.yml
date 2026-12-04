@@ -1,0 +1,83 @@
+name: 通知中国 Test 签名候选
+
+# 只唤醒 DevOps 扫描；候选验签、固定迁移与推广继续由 DevOps 执行。
+on:
+  workflow_run:
+    workflows: ["Deploy China Test"]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  notify:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      id-token: write
+    steps:
+      # workflow_run 使用默认分支代码；不检出构建源码或下载构建附件。
+      - name: 核对本次运行确已完成 Test 签名
+        id: signed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          WORKFLOW_PATH: ${{ github.event.workflow_run.path }}
+          SIGNING_STEPS: '{".github/workflows/deploy-test-cn.yml":["Sign the verified China Test runtime"]}'
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="$(jq -c --arg path "$WORKFLOW_PATH" '.[$path] // []' <<< "$SIGNING_STEPS")"
+          gh api --paginate --slurp "/repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" > "$RUNNER_TEMP/signing-jobs.json"
+          signed="$(jq -r --argjson expected "$expected" '
+            any(.[].jobs[];
+              .conclusion == "success" and
+              any(.steps[]?;
+                .conclusion == "success" and
+                (.name as $name | $expected | index($name) != null)))
+          ' "$RUNNER_TEMP/signing-jobs.json")"
+          echo "ready=$signed" >> "$GITHUB_OUTPUT"
+          echo "本次运行存在成功 Test 签名步骤：$signed" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 领取仅可发送通知的 AWS 身份
+        if: steps.signed.outputs.ready == 'true'
+        uses: aws-actions/configure-aws-credentials@ff717079ee2060e4bcee96c4779b553acc87447c # v4
+        with:
+          role-to-assume: arn:aws:iam::928112001319:role/platform-cn-test-release-notifier
+          aws-region: ap-east-1
+          audience: sts.amazonaws.com
+          unset-current-credentials: true
+          role-session-name: cn-test-notice-${{ github.run_id }}
+
+      - name: 唤醒中国 Test 候选扫描
+        if: steps.signed.outputs.ready == 'true'
+        env:
+          REPOSITORY: ${{ github.repository }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          PRODUCER_RUN_ID: ${{ github.event.workflow_run.id }}
+          PRODUCER_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          PRODUCER_WORKFLOW: ${{ github.event.workflow_run.path }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -n --arg repository "$REPOSITORY" --arg source_sha "$SOURCE_SHA" \
+            --arg run_id "$PRODUCER_RUN_ID" --arg run_attempt "$PRODUCER_RUN_ATTEMPT" \
+            --arg workflow "$PRODUCER_WORKFLOW" '
+            [{EventBusName: "platform-cn-test-release", Source: "aibrary.cn-test",
+              DetailType: "Signed Test images ready",
+              Detail: ({repository: $repository, source_sha: $source_sha,
+                run_id: $run_id, run_attempt: $run_attempt, workflow: $workflow} | tojson)}]
+          ' > "$RUNNER_TEMP/test-release-event.json"
+          aws events put-events --region ap-east-1 \
+            --entries "file://$RUNNER_TEMP/test-release-event.json" > "$RUNNER_TEMP/test-release-result.json"
+          jq -e '.FailedEntryCount == 0 and (.Entries | length == 1) and .Entries[0].EventId != null' \
+            "$RUNNER_TEMP/test-release-result.json"

@@ -486,3 +486,8 @@ If this project is helpful to you, welcome to give us a ⭐️ Star！
 <sub>Built with ❤️ by QuantumNous</sub>
 
 </div>
+
+## 中国 Test 候选通知
+
+`notify-test-cn-ready.yml` 监听登记的 Test 镜像工作流结束。只有本仓 main push 整体成功，且本次运行的成功作业确有成功的 Test 签名步骤时，才通过 GitHub OIDC 向香港 EventBridge 发送候选就绪通知。跳过签名、手动运行、PR 和 Prod 均不发送。
+通知只唤醒 DevOps 扫描；签名验证、同源固定迁移、精确镜像 PR 和 Flux 验收继续由 DevOps 交付。先上线 DevOps 的通知角色、事件总线及消费者，再合并通知工作流；回退时撤回该工作流，既有定时扫描继续运行。该工作流不检出应用源码或构建附件，也不持有跨仓写入令牌。
