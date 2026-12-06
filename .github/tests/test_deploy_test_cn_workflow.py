@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -38,18 +39,19 @@ def test_cn_test_workflow_only_pushes_an_immutable_candidate() -> None:
     assert ":latest" not in workflow
 
 
-def test_cn_test_workflow_hands_off_to_reviewed_devops_action() -> None:
+def test_cn_test_workflow_hands_off_to_reviewed_signer() -> None:
     workflow = text()
     assert "client-id: ${{ vars.DEVOPS_PR_APP_CLIENT_ID }}" in workflow
     assert "private-key: ${{ secrets.DEVOPS_PR_APP_PRIVATE_KEY }}" in workflow
     assert "repository: readai-team/aibrary-devops" in workflow
-    assert "ref: main" in workflow
     assert "permission-contents: read" in workflow
     assert "persist-credentials: false" in workflow
-    assert "uses: ./.devops/.github/actions/deploy-test-cn" in workflow
-    assert "product: open-newapi" in workflow
-    assert "source-sha: ${{ github.sha }}" in workflow
-    assert "source-directory: ." in workflow
+    signer_checkout = workflow.split("- name: Check out the reviewed Test signer", 1)[1].split("- name:", 1)[0]
+    assert re.search(r"ref: [0-9a-f]{40}\s", signer_checkout)
+    assert "uses: ./.signer/.github/actions/sign-test-cn-image" in workflow
+    assert "service: open-newapi" in workflow
+    assert "digest: ${{ steps.build-runtime.outputs.digest || steps.candidate.outputs.digest }}" in workflow
+    assert ".github/actions/deploy-test-cn" not in workflow
 
 
 def test_buildx_is_removed_before_the_isolated_docker_config() -> None:

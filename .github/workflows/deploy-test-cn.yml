@@ -21,7 +21,7 @@ env:
 
 jobs:
   deploy-cn-test:
-    name: Publish and deploy China Test
+    name: Publish China Test candidates
     if: github.ref == 'refs/heads/main'
     runs-on:
       - codebuild-botlearn-runner-cb-hk-${{ github.run_id }}-${{ github.run_attempt }}
@@ -41,40 +41,6 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           printf '%s' "$GITHUB_SHA" | grep -Eq '^[0-9a-f]{40}$'
           test "$(uname -m)" = aarch64
-
-      - name: Check whether the legacy Test rollout is needed
-        id: rollout
-        env:
-          BEFORE: ${{ github.event.before }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          legacy=true
-          if [[ "$GITHUB_EVENT_NAME" == push && "$BEFORE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$BEFORE^{commit}"; then
-            if git diff --quiet "$BEFORE" "$GITHUB_SHA" -- . ':(exclude).github/workflows/deploy-test-cn.yml'; then
-              legacy=false
-            fi
-          fi
-          echo "legacy=$legacy" >> "$GITHUB_OUTPUT"
-
-      - name: Create DevOps repository token
-        id: devops-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          client-id: ${{ vars.DEVOPS_PR_APP_CLIENT_ID }}
-          private-key: ${{ secrets.DEVOPS_PR_APP_PRIVATE_KEY }}
-          owner: readai-team
-          repositories: aibrary-devops
-          permission-contents: read
-
-      - name: Check out deployment action
-        uses: actions/checkout@v4
-        with:
-          repository: readai-team/aibrary-devops
-          ref: main
-          token: ${{ steps.devops-token.outputs.token }}
-          path: .devops
-          persist-credentials: false
 
       - name: Prepare isolated Docker client configuration
         run: |
@@ -172,6 +138,17 @@ jobs:
           docker pull --platform linux/arm64 "$image"
           test "$(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$GITHUB_SHA"
 
+      - name: Create DevOps repository token
+        id: devops-token
+        if: github.event_name == 'push'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.DEVOPS_PR_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DEVOPS_PR_APP_PRIVATE_KEY }}
+          owner: readai-team
+          repositories: aibrary-devops
+          permission-contents: read
+
       - name: Check out the reviewed Test signer
         if: github.event_name == 'push'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -198,14 +175,6 @@ jobs:
         with:
           service: open-newapi
           digest: ${{ steps.build-runtime.outputs.digest || steps.candidate.outputs.digest }}
-
-      - name: Migrate, promote and restart China Test
-        if: vars.CN_TEST_LEGACY_DEPLOY_DISABLED != 'true' && steps.rollout.outputs.legacy == 'true'
-        uses: ./.devops/.github/actions/deploy-test-cn
-        with:
-          product: open-newapi
-          source-sha: ${{ github.sha }}
-          source-directory: .
 
       - name: Cleanup isolated Docker state
         if: always()
