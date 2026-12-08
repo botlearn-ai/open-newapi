@@ -155,7 +155,7 @@ jobs:
         with:
           repository: readai-team/aibrary-devops
           token: ${{ steps.devops-token.outputs.token }}
-          ref: 25123a5209523655c2781be7b4c8beea5cad0551
+          ref: 70cbe0b4a94731eb65aa73d72e22c413f95b0d23
           path: .signer
           sparse-checkout: .github/actions/sign-test-cn-image
           persist-credentials: false
