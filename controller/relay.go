@@ -324,9 +324,11 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 }
 
 func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) bool {
-	// A bounded authorization records exactly one upstream attempt, including
-	// ambiguous failures. Retrying would create an unrecorded execution.
-	if c.GetHeader(service.IntegrationRequestHeader) != "" {
+	// A bounded authorization records one billable upstream execution. Only an
+	// attempt the upstream refused with an error status, before anything reached
+	// the client, may move to another channel; ambiguous failures never retry.
+	if c.GetHeader(service.IntegrationRequestHeader) != "" &&
+		(!openaiErr.IsUpstreamRejected() || c.Writer.Written()) {
 		return false
 	}
 	if openaiErr == nil {

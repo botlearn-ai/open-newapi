@@ -92,10 +92,18 @@ func (s *BillingSession) Settle(actualQuota int) error {
 // Refund 退还所有预扣费，幂等安全，异步执行。
 func (s *BillingSession) Refund(c *gin.Context) {
 	if s.integrationRequest != nil {
-		// A relay failure does not prove zero consumption. Explicitly surface the
-		// unresolved bill while preserving the hold; don't keep pretending it runs.
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if integrationFailureCostsNothing(c, s.relayInfo) {
+			// Every attempt was refused by the upstream before any output, or never
+			// reached it. Release the hold now instead of waiting for manual review.
+			if err := settleIntegrationRequest(s.integrationRequest.Id, 0); err == nil {
+				return
+			}
+			common.SysLog("integration request zero settlement failed; keeping hold for review")
+		}
+		// Other relay failures do not prove zero consumption. Explicitly surface the
+		// unresolved bill while preserving the hold; don't keep pretending it runs.
 		if err := model.DB.Model(&model.IntegrationRequest{}).
 			Where("id = ? AND state = ?", s.integrationRequest.Id, "running").
 			Update("state", "unresolved").Error; err != nil {
@@ -466,4 +474,14 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 		}
 		return session, nil
 	}
+}
+
+// integrationFailureCostsNothing is true only when nothing was sent to the client
+// and the last attempt either never reached an upstream or was answered with an
+// upstream error status. Earlier attempts are retried only under the same rule.
+func integrationFailureCostsNothing(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	if c == nil || info == nil || c.Writer.Written() {
+		return false
+	}
+	return info.LastError == nil || info.LastError.IsUpstreamRejected()
 }
