@@ -185,7 +185,8 @@ func (s *BillingSession) GetPreConsumedQuota() int {
 
 func (s *BillingSession) Reserve(targetQuota int) error {
 	if s.integrationRequest != nil {
-		if targetQuota > s.preConsumedQuota {
+		// Overdraft requests are charged after inference; no supplementary hold.
+		if !integrationOverdraft(s.integrationRequest) && targetQuota > s.preConsumedQuota {
 			return integrationBudgetError()
 		}
 		return nil

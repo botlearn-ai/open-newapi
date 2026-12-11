@@ -129,7 +129,10 @@ func Run(ctx context.Context, db *gorm.DB) error {
 			if err := applyReconciliation(conn); err != nil {
 				return err
 			}
-			return applyQuotaData(conn)
+			if err := applyQuotaData(conn); err != nil {
+				return err
+			}
+			return applyOverdraft(conn)
 		}
 		return conn.Transaction(func(tx *gorm.DB) error {
 			if dialect == "postgres" {
@@ -152,7 +155,10 @@ func Run(ctx context.Context, db *gorm.DB) error {
 			if err := applyReconciliation(tx); err != nil {
 				return err
 			}
-			return applyQuotaData(tx)
+			if err := applyQuotaData(tx); err != nil {
+				return err
+			}
+			return applyOverdraft(tx)
 		})
 	})
 }
@@ -173,7 +179,7 @@ func apply(db *gorm.DB, sql, checksum string) error {
 		}
 	}
 	var history []ledgerRow
-	laterVersions := []string{spendingVersion, reconciliationVersion, quotaDataVersion}
+	laterVersions := []string{spendingVersion, reconciliationVersion, quotaDataVersion, overdraftVersion}
 	if err := db.Table(ledgerTable).Select("version, checksum").Where("version NOT IN ?", laterVersions).Find(&history).Error; err != nil {
 		return err
 	}

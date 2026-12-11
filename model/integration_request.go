@@ -16,6 +16,11 @@ type IntegrationRequest struct {
 	ChargedQuota      int     `json:"charged_quota" gorm:"not null;default:0"`
 	CreatedTime       int64   `json:"created_time" gorm:"bigint;not null"`
 	SettledTime       int64   `json:"settled_time" gorm:"bigint;not null;default:0"`
+	// BillingMode "" holds MaxQuota before inference. "overdraft" charges only the
+	// actual cost after inference, may take the wallet negative, and treats MaxQuota
+	// as an audit ceiling. MaxInflight bounds concurrent overdraft requests per account.
+	BillingMode string `json:"billing_mode" gorm:"type:varchar(16);not null;default:''"`
+	MaxInflight int    `json:"max_inflight" gorm:"not null;default:0"`
 }
 
 // IntegrationRequestReconciliation is an immutable, attributable final-cost decision.
