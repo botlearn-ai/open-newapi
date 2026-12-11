@@ -21,11 +21,16 @@ func TestManifestMatchesBillingRequestModel(t *testing.T) {
 		live := &gorm.Statement{DB: db}
 		frozen := &gorm.Statement{DB: db}
 		require.NoError(t, live.Parse(&model.IntegrationRequest{}))
+		added := &gorm.Statement{DB: db}
 		require.NoError(t, frozen.Parse(&integrationRequestV1{}))
-		require.Equal(t, live.Schema.DBNames, frozen.Schema.DBNames)
+		require.NoError(t, added.Parse(&integrationRequestOverdraftV5{}))
+		require.Equal(t, live.Schema.DBNames, append(append([]string{}, frozen.Schema.DBNames...), added.Schema.DBNames...))
 		for _, name := range live.Schema.DBNames {
 			actual := live.Schema.FieldsByDBName[name]
 			planned := frozen.Schema.FieldsByDBName[name]
+			if planned == nil {
+				planned = added.Schema.FieldsByDBName[name]
+			}
 			require.Equal(t, db.Migrator().FullDataTypeOf(actual).SQL, db.Migrator().FullDataTypeOf(planned).SQL, name)
 			require.Equal(t, actual.PrimaryKey, planned.PrimaryKey, name)
 			require.Equal(t, actual.AutoIncrement, planned.AutoIncrement, name)
@@ -122,7 +127,7 @@ func TestMigrationPreservesDataAndIsIdempotent(t *testing.T) {
 		require.EqualValues(t, 1234, account.CreatedTime)
 		var count int64
 		require.NoError(t, db.Table(ledgerTable).Count(&count).Error)
-		require.EqualValues(t, 4, count)
+		require.EqualValues(t, 5, count)
 		insert := "INSERT INTO integration_requests (account_id, request_key, path, body_sha256, max_quota, quota_per_usd, state, provider_request_id, created_time) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
 		args := []any{1, "req-1", "/v1/chat/completions", strings.Repeat("b", 64), 100, 500000, "authorized", "provider-1", 12345}
 		require.NoError(t, db.Exec(insert, args...).Error)
@@ -199,7 +204,7 @@ func TestMigrationConcurrentServers(t *testing.T) {
 		}
 		var count int64
 		require.NoError(t, db.Table(ledgerTable).Count(&count).Error)
-		require.EqualValues(t, 4, count)
+		require.EqualValues(t, 5, count)
 	})
 }
 
