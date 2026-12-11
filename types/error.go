@@ -97,6 +97,22 @@ type NewAPIError struct {
 	errorCode      ErrorCode
 	StatusCode     int
 	Metadata       json.RawMessage
+	// upstreamRejected marks an error built from a non-2xx upstream HTTP response.
+	// The provider answered and refused the request, so no output was produced.
+	upstreamRejected bool
+}
+
+// MarkUpstreamRejected records that the upstream answered with an error status.
+func (e *NewAPIError) MarkUpstreamRejected() {
+	if e != nil {
+		e.upstreamRejected = true
+	}
+}
+
+// IsUpstreamRejected reports whether the upstream answered with an error status.
+// Transport failures and errors after a successful status are not included.
+func (e *NewAPIError) IsUpstreamRejected() bool {
+	return e != nil && e.upstreamRejected
 }
 
 // Unwrap enables errors.Is / errors.As to work with NewAPIError by exposing the underlying error.

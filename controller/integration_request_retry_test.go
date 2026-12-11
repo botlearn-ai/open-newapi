@@ -20,3 +20,16 @@ func TestIntegrationRequestBoundedRequestDoesNotRetryUnknownExecution(t *testing
 	c.Request.Header.Del(service.IntegrationRequestHeader)
 	require.True(t, shouldRetry(c, failure, 1), "ordinary accounts retain their existing retry policy")
 }
+
+func TestIntegrationRequestRetriesOnlyUpstreamRejectionBeforeOutput(t *testing.T) {
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	c.Request.Header.Set(service.IntegrationRequestHeader, "one-authorized-attempt")
+	busy := types.NewOpenAIError(errors.New("Service is too busy"), types.ErrorCodeBadResponseStatusCode, 503)
+	busy.MarkUpstreamRejected()
+	require.True(t, shouldRetry(c, busy, 1), "a refused attempt produced nothing and may move to another channel")
+	c.Writer.WriteHeader(200)
+	_, _ = c.Writer.Write([]byte("data: {}\n\n"))
+	require.False(t, shouldRetry(c, busy, 1), "once output reached the client the attempt is final")
+}
