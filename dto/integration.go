@@ -53,6 +53,9 @@ type IntegrationRequestInput struct {
 	MaxQuota       int    `json:"max_quota"`
 	// Required for prepare and when cancelling a missing authorization.
 	QuotaPerUsd float64 `json:"quota_per_usd,omitempty"`
+	// Optional. "overdraft" requires MaxInflight; omission keeps the hold mode.
+	BillingMode string `json:"billing_mode,omitempty"`
+	MaxInflight int    `json:"max_inflight,omitempty"`
 }
 
 // Zero is an explicit final-cost decision; omission must never mean zero.

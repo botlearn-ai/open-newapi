@@ -25,6 +25,14 @@ const IntegrationBillingProtocol = "bounded-v1"
 
 var ErrIntegrationRequestConflict = errors.New("integration request state or payload conflict")
 var ErrIntegrationRequestBudget = errors.New("integration request budget insufficient")
+var ErrIntegrationRequestConcurrency = errors.New("integration request concurrency limit reached")
+
+const IntegrationBillingModeOverdraft = "overdraft"
+
+// Requests still running after the partner's own inference timeout stop counting
+// toward the concurrency limit, so an orphaned request cannot block the account.
+const integrationInflightWindowSeconds = 900
+const integrationMaxInflightLimit = 100
 
 func validIntegrationQuotaUnit(unit float64) bool {
 	// Every provider quota unit must be exactly representable in micro-USD.
@@ -40,7 +48,27 @@ func validIntegrationAuthorization(req dto.IntegrationRequestInput) bool {
 	digest, err := hex.DecodeString(req.BodySHA256)
 	return err == nil && len(digest) == sha256.Size && req.BodySHA256 == strings.ToLower(req.BodySHA256) &&
 		req.MaxQuota > 0 && req.MaxQuota <= 1000000000000 && len(req.RequestKey) > 0 &&
-		len(req.RequestKey) <= 128 && supportedIntegrationPath(req.Path)
+		len(req.RequestKey) <= 128 && supportedIntegrationPath(req.Path) && validIntegrationBillingMode(req)
+}
+
+func validIntegrationBillingMode(req dto.IntegrationRequestInput) bool {
+	switch req.BillingMode {
+	case "":
+		return req.MaxInflight == 0
+	case IntegrationBillingModeOverdraft:
+		return req.MaxInflight >= 1 && req.MaxInflight <= integrationMaxInflightLimit
+	default:
+		return false
+	}
+}
+
+func sameIntegrationAuthorization(request model.IntegrationRequest, req dto.IntegrationRequestInput) bool {
+	return request.Path == req.Path && request.BodySHA256 == req.BodySHA256 && request.MaxQuota == req.MaxQuota &&
+		request.QuotaPerUsd == req.QuotaPerUsd && request.BillingMode == req.BillingMode && request.MaxInflight == req.MaxInflight
+}
+
+func integrationOverdraft(request *model.IntegrationRequest) bool {
+	return request != nil && request.BillingMode == IntegrationBillingModeOverdraft
 }
 
 func requestAccount(db *gorm.DB, integrationId, externalId string) (*model.IntegrationAccount, error) {
@@ -78,6 +106,7 @@ func PrepareIntegrationRequest(integrationId string, req dto.IntegrationRequestI
 		result = model.IntegrationRequest{
 			AccountId: account.Id, RequestKey: req.RequestKey, Path: req.Path,
 			BodySHA256: req.BodySHA256, MaxQuota: req.MaxQuota, QuotaPerUsd: req.QuotaPerUsd,
+			BillingMode: req.BillingMode, MaxInflight: req.MaxInflight,
 			State: "ready", CreatedTime: common.GetTimestamp(),
 		}
 		inserted := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&result)
@@ -90,7 +119,7 @@ func PrepareIntegrationRequest(integrationId string, req dto.IntegrationRequestI
 			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("account_id = ? AND request_key = ?", account.Id, req.RequestKey).First(&result).Error; err != nil {
 				return err
 			}
-			if result.Path != req.Path || result.BodySHA256 != req.BodySHA256 || result.MaxQuota != req.MaxQuota || result.QuotaPerUsd != req.QuotaPerUsd {
+			if !sameIntegrationAuthorization(result, req) {
 				return ErrIdempotencyConflict
 			}
 		}
@@ -140,15 +169,14 @@ func CancelIntegrationRequest(integrationId string, req dto.IntegrationRequestIn
 			// arrives after the cancellation response. It does not reserve funds.
 			result = model.IntegrationRequest{AccountId: account.Id, RequestKey: req.RequestKey,
 				Path: req.Path, BodySHA256: req.BodySHA256, MaxQuota: req.MaxQuota,
-				QuotaPerUsd: req.QuotaPerUsd, State: "cancelled",
+				QuotaPerUsd: req.QuotaPerUsd, BillingMode: req.BillingMode, MaxInflight: req.MaxInflight, State: "cancelled",
 				CreatedTime: common.GetTimestamp(), SettledTime: common.GetTimestamp()}
 			return tx.Create(&result).Error
 		}
 		if err != nil {
 			return err
 		}
-		if req.Path != "" && (result.Path != req.Path || result.BodySHA256 != req.BodySHA256 ||
-			result.MaxQuota != req.MaxQuota || result.QuotaPerUsd != req.QuotaPerUsd) {
+		if req.Path != "" && !sameIntegrationAuthorization(result, req) {
 			return ErrIdempotencyConflict
 		}
 		if result.State == "cancelled" {
@@ -218,7 +246,10 @@ func claimIntegrationBilling(c *gin.Context, info *relaycommon.RelayInfo, estima
 		if request.State != "ready" || request.Path != c.Request.URL.Path || request.BodySHA256 != digest {
 			return ErrIntegrationRequestConflict
 		}
-		if request.MaxQuota < estimated || request.QuotaPerUsd != common.QuotaPerUnit {
+		overdraft := integrationOverdraft(&request)
+		// Overdraft requests are charged after inference, so the pre-inference
+		// estimate no longer gates them; MaxQuota stays an audit ceiling.
+		if (!overdraft && request.MaxQuota < estimated) || request.QuotaPerUsd != common.QuotaPerUnit {
 			return ErrIntegrationRequestBudget
 		}
 		if info.TieredBillingSnapshot != nil && info.TieredBillingSnapshot.QuotaPerUnit != request.QuotaPerUsd {
@@ -231,6 +262,9 @@ func claimIntegrationBilling(c *gin.Context, info *relaycommon.RelayInfo, estima
 		}
 		if claimed.RowsAffected != 1 {
 			return ErrIntegrationRequestConflict
+		}
+		if overdraft {
+			return claimIntegrationOverdraftTx(tx, info, &account, &request)
 		}
 		user := tx.Model(&model.User{}).Where("id = ? AND status = ? AND quota >= ?", info.UserId, common.UserStatusEnabled, request.MaxQuota).Update("quota", gorm.Expr("quota - ?", request.MaxQuota))
 		if user.Error != nil {
@@ -249,12 +283,52 @@ func claimIntegrationBilling(c *gin.Context, info *relaycommon.RelayInfo, estima
 		request.State = "running"
 		return nil
 	})
+	if errors.Is(err, ErrIntegrationRequestConcurrency) {
+		return nil, types.NewErrorWithStatusCode(err, types.ErrorCodeIntegrationConcurrencyLimited, http.StatusTooManyRequests, types.ErrOptionWithSkipRetry())
+	}
 	if err != nil {
 		return nil, types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusConflict, types.ErrOptionWithSkipRetry())
 	}
-	invalidateIntegrationBillingCache(info.UserId)
-	info.FinalPreConsumedQuota, info.BillingSource = request.MaxQuota, BillingSourceWallet
-	return &BillingSession{relayInfo: info, integrationRequest: &request, preConsumedQuota: request.MaxQuota}, nil
+	held := request.MaxQuota
+	if integrationOverdraft(&request) {
+		held = 0
+	} else {
+		invalidateIntegrationBillingCache(info.UserId)
+	}
+	info.FinalPreConsumedQuota, info.BillingSource = held, BillingSourceWallet
+	return &BillingSession{relayInfo: info, integrationRequest: &request, preConsumedQuota: held}, nil
+}
+
+// claimIntegrationOverdraftTx admits a request while the wallet and token are
+// still positive and fewer than MaxInflight recent requests are running. Nothing
+// is deducted here; settlement charges the actual cost. The caller holds the
+// account row lock, which serializes the concurrency count.
+func claimIntegrationOverdraftTx(tx *gorm.DB, info *relaycommon.RelayInfo, account *model.IntegrationAccount, request *model.IntegrationRequest) error {
+	var running int64
+	since := common.GetTimestamp() - integrationInflightWindowSeconds
+	if err := tx.Model(&model.IntegrationRequest{}).
+		Where("account_id = ? AND state = ? AND id <> ? AND created_time >= ?", account.Id, "running", request.Id, since).
+		Count(&running).Error; err != nil {
+		return err
+	}
+	if running >= int64(request.MaxInflight) {
+		return ErrIntegrationRequestConcurrency
+	}
+	var funded int64
+	if err := tx.Model(&model.User{}).Where("id = ? AND status = ? AND quota > 0", info.UserId, common.UserStatusEnabled).Count(&funded).Error; err != nil {
+		return err
+	}
+	if funded != 1 {
+		return ErrIntegrationRequestBudget
+	}
+	if err := tx.Model(&model.Token{}).Where("id = ? AND user_id = ? AND status = ? AND (expired_time = -1 OR expired_time > ?) AND (unlimited_quota = ? OR remain_quota > 0)", info.TokenId, info.UserId, common.TokenStatusEnabled, common.GetTimestamp(), true).Count(&funded).Error; err != nil {
+		return err
+	}
+	if funded != 1 {
+		return ErrIntegrationRequestBudget
+	}
+	request.State = "running"
+	return nil
 }
 
 func invalidateIntegrationBillingCache(userId int) {
@@ -298,7 +372,7 @@ func recordIntegrationSettlementTx(tx *gorm.DB, requestId int, actual int) error
 	if request.State != "running" && request.State != "unresolved" {
 		return ErrIntegrationRequestConflict
 	}
-	if actual > request.MaxQuota {
+	if actual > request.MaxQuota && !integrationOverdraft(&request) {
 		if err := tx.Model(&account).Update("billing_suspended", true).Error; err != nil {
 			return err
 		}
@@ -342,14 +416,24 @@ func settleIntegrationRequest(requestId int, actual int) error {
 			return ErrIntegrationRequestConflict
 		}
 		userId = account.UserId
-		if actual > request.MaxQuota {
+		overdraft := integrationOverdraft(&request)
+		if actual > request.MaxQuota && overdraft {
+			common.SysLog(fmt.Sprintf("integration overdraft request %d exceeded its audit ceiling: actual=%d max=%d", request.Id, actual, request.MaxQuota))
+		}
+		if actual > request.MaxQuota && !overdraft {
 			// Keep the full computed cost and original hold; no unauthorized extra debit.
 			if err := tx.Model(&account).Update("billing_suspended", true).Error; err != nil {
 				return err
 			}
 			return tx.Model(&request).Updates(map[string]interface{}{"state": "disputed", "actual_quota": actual, "settled_time": common.GetTimestamp()}).Error
 		}
-		refund := request.MaxQuota - actual
+		// Hold mode returns the unused hold. Overdraft held nothing, so the whole
+		// actual cost is debited and the wallet may become negative.
+		held := request.MaxQuota
+		if overdraft {
+			held = 0
+		}
+		refund := held - actual
 		updated := tx.Model(&request).Where("state = ?", "settling").Updates(map[string]interface{}{"state": "settled", "charged_quota": actual, "settled_time": common.GetTimestamp()})
 		if updated.Error != nil {
 			return updated.Error
